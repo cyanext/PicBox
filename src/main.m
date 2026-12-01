@@ -23,6 +23,7 @@
 #define BTN 26   // 打开目录按钮的直径
 #define MARGIN 12
 #define POLL 0.3 // 看剪贴板的间隔（秒）
+#define WAIT 3   // 剪贴板变了但图还读不到时，最多等这么久（秒）
 #define DEFAULT_KEEP_DAYS 14
 #define PIN_AREA 0.15   // 刚钉上时最多占屏幕可用面积的这个比例
 #define PIN_SIDE 0.5    // 宽、高各自最多占屏幕可用区域的这个比例
@@ -769,7 +770,9 @@ static NSButton *roundButton(NSString *symbol, NSString *desc, id target, SEL ac
 @end
 
 @implementation AppDelegate {
-    NSInteger _lastChange;
+    NSInteger _lastChange;   // 已经处理完的那次剪贴板变化
+    NSInteger _waitChange;   // 正在等图的那次变化，和它开始等的时间
+    CFAbsoluteTime _waitSince;
     NSData *_lastRaw; // 上一次存的剪贴板原始数据，几秒内又来一样的就不再存
     CFAbsoluteTime _lastRawAt;
 }
@@ -1082,16 +1085,32 @@ static BOOL isImageFile(NSURL *u) {
 // 2. 不带文件链接、但带文字的跳过：Excel、Word 复制表格或文字时会附带一张预览图
 // 3. 密码管理器等标了「隐藏」「临时」的内容跳过
 // 4. 几秒内剪贴板又写进一模一样的图（有的应用会连写两次），不重复存
+// 5. 剪贴板变了但还读不到内容时先不算处理完，之后每次轮询接着读，读到或等满 WAIT 秒为止。
+//    飞书截图等应用先清空剪贴板、过一会儿才放图，清空时变化计数加一、放图时不加，只读一次会正好读到空的
 // 读剪贴板在主线程；转格式、写文件、做小图放到后台，大图也不卡界面
 - (void)poll:(NSTimer *)t {
     NSPasteboard *pb = NSPasteboard.generalPasteboard;
-    if (pb.changeCount == _lastChange) {
+    NSInteger change = pb.changeCount;
+    if (change == _lastChange) {
         return;
     }
-    _lastChange = pb.changeCount;
+    if (change != _waitChange) {
+        _waitChange = change;
+        _waitSince = CFAbsoluteTimeGetCurrent();
+    }
+    if ([self readPasteboard:pb] || CFAbsoluteTimeGetCurrent() - _waitSince >= WAIT) {
+        _lastChange = change;
+    }
+}
+
+// 处理完（存了，或确定不用存）返回 YES；内容还没放好、读不到返回 NO，下次轮询再读
+- (BOOL)readPasteboard:(NSPasteboard *)pb {
     NSArray *types = pb.types;
+    if (!types.count) {
+        return NO;
+    }
     if ([types containsObject:@"org.nspasteboard.ConcealedType"] || [types containsObject:@"org.nspasteboard.TransientType"]) {
-        return;
+        return YES;
     }
     NSArray<NSURL *> *files = [pb readObjectsForClasses:@[ NSURL.class ]
                                                 options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
@@ -1104,16 +1123,16 @@ static BOOL isImageFile(NSURL *u) {
             }
         }
         if (!images.count) {
-            return;
+            return YES;
         }
         if ([NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier isEqualToString:@"com.apple.finder"]) {
             for (NSURL *u in images) {
                 [self store:nil file:u];
             }
-            return;
+            return YES;
         }
     } else if ([types containsObject:NSPasteboardTypeString]) {
-        return;
+        return YES;
     }
     NSString *type = nil;
     for (NSString *ty in @[ NSPasteboardTypePNG, NSPasteboardTypeTIFF, @"public.jpeg" ]) {
@@ -1122,17 +1141,21 @@ static BOOL isImageFile(NSURL *u) {
             break;
         }
     }
-    NSData *raw = type ? [pb dataForType:type] : nil;
+    if (!type) {
+        return YES;
+    }
+    NSData *raw = [pb dataForType:type];
     if (!raw.length) {
-        return;
+        return NO;
     }
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (now - _lastRawAt < 5 && [raw isEqualToData:_lastRaw]) {
-        return;
+        return YES;
     }
     _lastRaw = raw;
     _lastRawAt = now;
     [self store:@[ raw, type ] file:nil];
+    return YES;
 }
 
 // 后台存一张：raw 是 @[剪贴板数据, 类型]，或者 file 是访达里复制的图片文件。存好、做好小图后回主线程加一张牌

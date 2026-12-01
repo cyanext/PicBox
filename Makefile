@@ -61,7 +61,8 @@ install: app
 	@# 换了图标后访达、启动台会继续显示缓存里的旧图：更新时间、重新登记，让系统重读图标
 	touch "$(INSTALLED)"
 	/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$(INSTALLED)"
-	open "$(INSTALLED)"
+	@# 不带终端的 TZ 打开：带上的话截图文件名会按终端设的时区取时间，和系统时区对不上
+	env -u TZ open "$(INSTALLED)"
 
 # 发布用的安装包：dist/PicBox-<版本>.zip，传到 GitHub Release，程序自动更新时下载它
 zip: app

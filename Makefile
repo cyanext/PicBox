@@ -22,13 +22,20 @@ CFLAGS  := -fobjc-arc -O2 -arch arm64 -arch x86_64 -mmacosx-version-min=$(MIN_MA
 LDFLAGS := -framework Cocoa -framework QuartzCore -framework ServiceManagement \
            -framework UniformTypeIdentifiers -framework ImageIO -framework Vision
 
-.PHONY: build icon app install zip clean
+.PHONY: build test-dedupe icon app install zip clean
 
 build: $(BIN)
 
 $(BIN): $(SRCS) $(HDRS)
 	@mkdir -p $(BUILD)
 	clang $(CFLAGS) -o $@ $(SRCS) $(LDFLAGS)
+
+test-dedupe: $(BUILD)/test-dedupe
+	$<
+
+$(BUILD)/test-dedupe: tests/deduplication.m $(SRCS) $(HDRS)
+	@mkdir -p $(BUILD)
+	clang $(CFLAGS) -o $@ $< $(filter-out src/main.m,$(SRCS)) $(LDFLAGS)
 
 # 程序自己把图标画出来，再打成 icns
 icon: $(ICNS)

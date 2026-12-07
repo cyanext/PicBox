@@ -773,8 +773,9 @@ static NSButton *roundButton(NSString *symbol, NSString *desc, id target, SEL ac
     NSInteger _lastChange;   // 已经处理完的那次剪贴板变化
     NSInteger _waitChange;   // 正在等图的那次变化，和它开始等的时间
     CFAbsoluteTime _waitSince;
-    NSData *_lastRaw; // 上一次存的剪贴板原始数据，几秒内又来一样的就不再存
-    CFAbsoluteTime _lastRawAt;
+    dispatch_queue_t _storageQueue;
+    NSURL *_lastSavedURL; // 仅在保存队列上访问，按实际写入顺序比较
+    NSData *_lastSavedData;
 }
 
 // 本程序一直在后台（暂存区不抢焦点），后台程序设的光标会被前台程序盖掉，拖文件夹按钮时手形出不来。
@@ -907,6 +908,7 @@ static void migrateFromOldName(void) {
 
     // 启动时清一次，之后每小时一次
     [self cleanup];
+    [self startImageStorage];
     NSTimer *ct = [NSTimer timerWithTimeInterval:3600 target:self selector:@selector(cleanup) userInfo:nil repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:ct forMode:NSRunLoopCommonModes];
 
@@ -1084,7 +1086,7 @@ static BOOL isImageFile(NSURL *u) {
 //    截图目录里的文件不再存，免得从这里复制一张又多一张
 // 2. 不带文件链接、但带文字的跳过：Excel、Word 复制表格或文字时会附带一张预览图
 // 3. 密码管理器等标了「隐藏」「临时」的内容跳过
-// 4. 几秒内剪贴板又写进一模一样的图（有的应用会连写两次），不重复存
+// 4. 保存队列只和上一张成功保存的图片比较，中间复制文字也不重置
 // 5. 剪贴板变了但还读不到内容时先不算处理完，之后每次轮询接着读，读到或等满 WAIT 秒为止。
 //    飞书截图等应用先清空剪贴板、过一会儿才放图，清空时变化计数加一、放图时不加，只读一次会正好读到空的
 // 读剪贴板在主线程；转格式、写文件、做小图放到后台，大图也不卡界面
@@ -1148,19 +1150,45 @@ static BOOL isImageFile(NSURL *u) {
     if (!raw.length) {
         return NO;
     }
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - _lastRawAt < 5 && [raw isEqualToData:_lastRaw]) {
-        return YES;
-    }
-    _lastRaw = raw;
-    _lastRawAt = now;
     [self store:@[ raw, type ] file:nil];
     return YES;
 }
 
+// 从已有截图接续，升级或重启后的第一次剪贴板回写也能去重。
+- (void)startImageStorage {
+    _storageQueue = dispatch_queue_create("local.picbox.image-storage", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(_storageQueue, ^{
+        NSArray *keys = @[ NSURLCreationDateKey, NSURLIsRegularFileKey ];
+        NSURL *dir = [NSURL fileURLWithPath:saveDirPath() isDirectory:YES];
+        NSArray *files = [NSFileManager.defaultManager contentsOfDirectoryAtURL:dir includingPropertiesForKeys:keys
+                                                                       options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
+        NSDate *newest = nil;
+        for (NSURL *url in files) {
+            NSString *name = url.lastPathComponent;
+            if (!([name hasPrefix:@"截图 "] || [name hasPrefix:@"截圖 "] || [name hasPrefix:@"Screenshot "]) || !isImageFile(url)) {
+                continue;
+            }
+            NSDictionary *values = [url resourceValuesForKeys:keys error:nil];
+            NSDate *date = values[NSURLCreationDateKey];
+            if (![values[NSURLIsRegularFileKey] boolValue] || !date) {
+                continue;
+            }
+            NSComparisonResult order = newest ? [date compare:newest] : NSOrderedDescending;
+            if (order == NSOrderedDescending || (order == NSOrderedSame &&
+                [name compare:self->_lastSavedURL.lastPathComponent options:NSNumericSearch] == NSOrderedDescending)) {
+                newest = date;
+                self->_lastSavedURL = url;
+            }
+        }
+        if (self->_lastSavedURL) {
+            self->_lastSavedData = [NSData dataWithContentsOfURL:self->_lastSavedURL options:NSDataReadingMappedIfSafe error:nil];
+        }
+    });
+}
+
 // 后台存一张：raw 是 @[剪贴板数据, 类型]，或者 file 是访达里复制的图片文件。存好、做好小图后回主线程加一张牌
 - (void)store:(NSArray *)raw file:(NSURL *)file {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(_storageQueue, ^{
         NSData *data;
         NSString *ext;
         if (file) {
@@ -1174,11 +1202,16 @@ static BOOL isImageFile(NSURL *u) {
             data = raw[0];
             ext = [raw[1] isEqualToString:NSPasteboardTypePNG] ? @"png" : @"jpg";
         }
+        if ([data isEqualToData:self->_lastSavedData] && [NSFileManager.defaultManager fileExistsAtPath:self->_lastSavedURL.path]) {
+            return;
+        }
         NSImage *thumb = data ? makeThumb(data) : nil;
         NSURL *url = thumb ? [self save:data ext:ext] : nil;
         if (!url) {
             return;
         }
+        self->_lastSavedURL = url;
+        self->_lastSavedData = data;
         dispatch_async(dispatch_get_main_queue(), ^{
             [self addCard:url image:thumb];
         });
